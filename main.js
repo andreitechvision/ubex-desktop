@@ -500,7 +500,10 @@ if (needsX11) {
   function wireHealth(win) {
     const contents = win.webContents;
     // Windows: logging off or shutting down ends the session without a quit.
-    win.on('session-end', () => recordExit('shutdown'));
+    win.on('session-end', () => {
+      systemEnding = true;
+      recordExit('shutdown');
+    });
     ['show', 'hide', 'minimize', 'restore', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen'].forEach((ev) => win.on(ev, () => note(`window ${ev}`)));
     win.on('focus', () => note('window focused'));
     win.on('blur', () => note('window lost focus'));
@@ -721,6 +724,71 @@ if (needsX11) {
   // The app is ending on purpose (quit, a shutdown, a logout's signal): its processes going is not a crash (L8).
   let ending = false;
   const CHILD_GONE_WAIT_MS = 5000;
+
+  // ── Saying "I left" before the window goes (1.6.6) ─────────────────────────────────────────────
+  // Closing the window quits the app at once, and the page's "I left" (presence/leave, sent as the page goes) went
+  // down with the app's network: the person stayed Online for others until the server's 12-minute silence limit
+  // (1 Dec 2026, the owner: opened the app for a moment, closed it, still Online). Now a close waits for it: the
+  // window hides at once, the page sends it and gets the answer (ubexDesktop.onClosing), then the window closes —
+  // BYE_WAIT_MS at most. Never on a shutdown, logout or signal (`systemEnding`): those must not wait. A page that
+  // does not listen (an older web app) closes as before. A close the page cancels ("leave this page?" in a call)
+  // shows the window again.
+  const BYE_WAIT_MS = 2500;
+  let systemEnding = false;
+  let byeSeq = 0;
+  const byeWanted = new Set(); // webContents ids whose page listens
+  const byeWaits = new Map(); // id -> done()
+  ipcMain.on('ubex:closing-wanted', (event, on) => {
+    if (!(event.senderFrame && isAppUrl(event.senderFrame.url))) return;
+    const id = event.sender.id;
+    if (!on) byeWanted.delete(id);
+    else if (!byeWanted.has(id)) {
+      byeWanted.add(id);
+      event.sender.once('destroyed', () => byeWanted.delete(id));
+    }
+  });
+  ipcMain.on('ubex:closing-done', (event, n) => {
+    const done = byeWaits.get(n);
+    if (done) done();
+  });
+  function wireGoodbye(win) {
+    const contents = win.webContents;
+    const contentsId = contents.id;
+    let said = false;
+    let hidden = false;
+    win.on('close', (e) => {
+      if (said || systemEnding || win.isDestroyed() || !byeWanted.has(contentsId)) return;
+      e.preventDefault();
+      said = true;
+      const n = ++byeSeq;
+      const started = Date.now();
+      let finished = false;
+      const finish = (how) => {
+        if (finished) return;
+        finished = true;
+        byeWaits.delete(n);
+        note(`said "I left" before closing (${how}, ${Date.now() - started} ms)`);
+        if (!win.isDestroyed()) win.close();
+      };
+      byeWaits.set(n, () => finish('answered'));
+      setTimeout(() => finish('timed out'), BYE_WAIT_MS);
+      try {
+        win.hide();
+        hidden = true;
+      } catch (err) {}
+      try {
+        contents.send('ubex:closing', n);
+      } catch (err) {
+        finish('page gone');
+      }
+    });
+    // The page kept the window open (beforeunload): show it again, and say goodbye again on the next close.
+    contents.on('will-prevent-unload', () => {
+      said = false;
+      if (hidden && !win.isDestroyed()) win.show();
+      hidden = false;
+    });
+  }
   function recordExit(why) {
     try {
       fs.writeFileSync(exitFile(), JSON.stringify({ at: Date.now(), why }));
@@ -739,6 +807,7 @@ if (needsX11) {
       try {
         process.on(sig, () => {
           ending = true;
+          systemEnding = true;
           note(`ended by the system (${sig})`);
           recordExit('ended');
           app.quit();
@@ -750,6 +819,7 @@ if (needsX11) {
     try {
       powerMonitor.on('shutdown', () => {
         ending = true;
+        systemEnding = true;
         note('computer shutting down');
         recordExit('shutdown');
       });
@@ -1503,6 +1573,7 @@ if (needsX11) {
     // Once the GPU process is up, so the first health report already names the card and driver.
     setTimeout(readGpu, 5000);
     mainWindow = createWindow(appUrlFromArgs(process.argv));
+    wireGoodbye(mainWindow);
     mainWindow.on('closed', () => {
       mainWindow = null;
     });

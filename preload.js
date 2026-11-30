@@ -91,6 +91,22 @@ contextBridge.exposeInMainWorld('ubexDesktop', {
     // (1.6.0) The hosts this app can get code from: a key's repository part is 'gitlab:<path>' for GitLab.
     hosts: ['github', 'gitlab'],
   },
+  // (1.6.6 on) Before the window closes, the app asks the page once: `callback()` may return a promise (the "I left"
+  // request); the window closes when it settles, or after 2.5 s at most. Returns a function that stops listening.
+  onClosing: (callback) => {
+    const listener = (_event, n) => {
+      Promise.resolve()
+        .then(() => callback())
+        .catch(() => {})
+        .then(() => ipcRenderer.send('ubex:closing-done', n));
+    };
+    ipcRenderer.on('ubex:closing', listener);
+    ipcRenderer.send('ubex:closing-wanted', true);
+    return () => {
+      ipcRenderer.removeListener('ubex:closing', listener);
+      ipcRenderer.send('ubex:closing-wanted', false);
+    };
+  },
   // The zoom level in percent, each time Ctrl + / - / 0 or Ctrl + wheel changes it (1.2.0 on).
   onZoom: (callback) => {
     const listener = (_event, percent) => callback(percent);
