@@ -10,6 +10,7 @@
 // it draws (Settings → Desktop app → Graphics), and updates on Linux installed without freezing the window.
 // (1.5.6) Every record carries a timeline of what the window and its processes did before it, and a run that was
 // killed (a stuck window closed by force) is reported on the next start with how it was at the end.
+// (1.6.7) No more white window when chat.ubex.ai cannot be loaded: a "No internet connection" page that retries by itself.
 
 const { app, BrowserWindow, Menu, Notification, desktopCapturer, dialog, ipcMain, powerMonitor, nativeImage, nativeTheme, net, session, shell } = require('electron');
 const fs = require('fs');
@@ -232,8 +233,101 @@ if (needsX11) {
     win.on('focus', () => win.flashFrame(false));
     wireContents(win.webContents);
     wireHealth(win);
+    wireOffline(win);
     win.loadURL(startUrl || APP_URL);
     return win;
+  }
+
+  // ── No connection (1.6.7) ────────────────────────────────────────────────────────────
+  // Electron shows an empty white window when chat.ubex.ai cannot be loaded (no internet, the address not found, the
+  // server down). Instead the window shows why, with Try again, and checks every few seconds: as soon as the site
+  // answers, the page that failed is loaded (a link opened from an email included). Only the window's own page load;
+  // a connection lost after the app is open is the web app's to show.
+  const OFFLINE_RETRY_MS = 5000;
+  const OFFLINE_CHECK_TIMEOUT_MS = 8000;
+  let offlineIcon = null;
+
+  function offlinePage(target, online) {
+    if (offlineIcon === null) {
+      try {
+        offlineIcon = 'data:image/png;base64,' + fs.readFileSync(path.join(__dirname, 'build/icon.png')).toString('base64');
+      } catch (e) {
+        offlineIcon = '';
+      }
+    }
+    const title = online ? 'Can’t reach Ubex Chat' : 'No internet connection';
+    const text = online
+      ? 'Ubex Chat isn’t answering right now. Check your connection, or try again in a moment.'
+      : 'Check your Wi-Fi or network cable.';
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Ubex Chat</title>
+<style>
+:root{--bg:#ffffff;--fg:#0f172a;--muted:#64748b;--btn:#0f172a;--btn-fg:#ffffff;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#000000;--fg:#f1f5f9;--muted:#94a3b8;--btn:#f1f5f9;--btn-fg:#000000;color-scheme:dark}}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;align-items:center;justify-content:center;user-select:none}
+main{max-width:420px;padding:24px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:12px}
+img{width:64px;height:64px;margin-bottom:8px}
+h1{font-size:20px;margin:0;font-weight:600}
+p{margin:0;color:var(--muted)}
+button{margin-top:12px;border:0;border-radius:8px;padding:10px 22px;font:inherit;font-weight:600;background:var(--btn);color:var(--btn-fg);cursor:pointer}
+button:disabled{opacity:.6;cursor:default}
+small{color:var(--muted);font-size:13px}
+</style></head><body><main>
+${offlineIcon ? `<img src="${offlineIcon}" alt="">` : ''}
+<h1>${title}</h1>
+<p>${text}</p>
+<button id="again">Try again</button>
+<small>Ubex Chat will open by itself when the connection is back.</small>
+</main><script>
+const target = ${JSON.stringify(target).replace(/</g, '\\u003c')};
+const button = document.getElementById('again');
+function again() { button.disabled = true; button.textContent = 'Connecting…'; location.href = target; }
+button.addEventListener('click', again);
+window.addEventListener('online', () => setTimeout(again, 1000));
+</script></body></html>`;
+    return 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
+  }
+
+  function wireOffline(win) {
+    const contents = win.webContents;
+    let target = APP_URL;
+    let timer = null;
+    let checking = false;
+    const stop = () => {
+      if (timer) clearInterval(timer);
+      timer = null;
+    };
+    const check = () => {
+      if (checking || contents.isDestroyed() || !net.isOnline()) return;
+      checking = true;
+      const abort = new AbortController();
+      const giveUp = setTimeout(() => abort.abort(), OFFLINE_CHECK_TIMEOUT_MS);
+      net
+        .fetch(APP_ORIGIN + '/', { method: 'HEAD', cache: 'no-store', signal: abort.signal })
+        .then((res) => {
+          if (res.status < 500 && timer && !contents.isDestroyed()) {
+            stop();
+            note('connection back: loading the app');
+            contents.loadURL(target);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          clearTimeout(giveUp);
+          checking = false;
+        });
+    };
+    contents.on('did-fail-load', (_e, code, _desc, url, isMain) => {
+      // -3 is a load cut short by another one (a redirect, a second click), not a failure.
+      if (!isMain || code === -3 || String(url || '').startsWith('data:')) return;
+      target = isAppUrl(url) ? url : APP_URL;
+      contents.loadURL(offlinePage(target, net.isOnline()));
+      if (!timer) timer = setInterval(check, OFFLINE_RETRY_MS);
+    });
+    contents.on('did-navigate', (_e, url) => {
+      if (isAppUrl(url)) stop();
+    });
+    win.on('closed', stop);
   }
 
   // ── Health (1.5.2) ───────────────────────────────────────────────────────────────────
